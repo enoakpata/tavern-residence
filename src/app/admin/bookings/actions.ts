@@ -124,12 +124,12 @@ const EMPTY_OPTIONAL_DETAIL: OptionalDetailColumns = {
 
 export type GetBookingDetailResult =
   | {
-      status: 'ok'
-      booking: NonNullable<Awaited<ReturnType<typeof fetchBookingDetailRow>>>
-      // Active promotions, so the detail view's previews (edit dates,
-      // early checkout) price exactly as the server will.
-      promotions: Promotion[]
-    }
+    status: 'ok'
+    booking: NonNullable<Awaited<ReturnType<typeof fetchBookingDetailRow>>>
+    // Active promotions, so the detail view's previews (edit dates,
+    // early checkout) price exactly as the server will.
+    promotions: Promotion[]
+  }
   | { status: 'not_found' }
   | { status: 'error' }
 
@@ -301,9 +301,9 @@ export async function createManualBooking(formData: FormData): Promise<CreateMan
   const roomTotal = room ? stayTotal(room, checkIn, checkOut, promos) : 0
   const discountFields = discountInput.discount
     ? {
-        discount_amount: discountInput.discount.type === 'amount' ? discountInput.discount.value : null,
-        discount_percent: discountInput.discount.type === 'percent' ? discountInput.discount.value : null,
-      }
+      discount_amount: discountInput.discount.type === 'amount' ? discountInput.discount.value : null,
+      discount_percent: discountInput.discount.type === 'percent' ? discountInput.discount.value : null,
+    }
     : {}
   if (discountInput.discount?.type === 'amount' && discountInput.discount.value > roomTotal) {
     return { success: false, error: `The discount can't be more than the room total (₦${roomTotal.toLocaleString()}).` }
@@ -349,10 +349,10 @@ export async function createManualBooking(formData: FormData): Promise<CreateMan
     ...(lateCheckoutFee != null ? { late_checkout_fee: lateCheckoutFee } : {}),
     ...(discountInput.discount
       ? {
-          discount_amount: discountAmount,
-          discount_percent: discountInput.discount.type === 'percent' ? discountInput.discount.value : null,
-          discount_reason: discountInput.discount.reason,
-        }
+        discount_amount: discountAmount,
+        discount_percent: discountInput.discount.type === 'percent' ? discountInput.discount.value : null,
+        discount_reason: discountInput.discount.reason,
+      }
       : {}),
   })
 
@@ -871,7 +871,7 @@ export async function editBookingDates(
   const supabase = await createClient()
   const { data: booking, error: fetchError } = await supabase
     .from('Bookings')
-    .select('room_id, check_in, check_out, status, Rooms (price_per_night)')
+    .select('room_id, check_in, check_out, status, Rooms (name, price_per_night)')
     .eq('id', bookingId)
     .single()
 
@@ -914,14 +914,28 @@ export async function editBookingDates(
   }
 
   const room = Array.isArray(booking.Rooms) ? booking.Rooms[0] : booking.Rooms
-  const newTotal = (room?.price_per_night ?? 0) * nightsBetween(newCheckIn, newCheckOut)
+  if (!room) return { success: false, error: 'Room not found for this booking.' }
+
+  // Same pricing as changeBookingRoom: promo-aware night-by-night total,
+  // plus any early check-in / late check-out fees, minus any discount.
+  const promos = await getPromotions(supabase)
+  const adjustments = await fetchAdjustments(supabase, bookingId)
+  const { total: newTotal, discountUpdate } = priceWithAdjustments(
+    stayTotal(room, newCheckIn, newCheckOut, promos),
+    adjustments
+  )
 
   const { error } = await supabase
     .from('Bookings')
-    .update({ check_in: newCheckIn, check_out: newCheckOut, total_amount: newTotal })
+    .update({ check_in: newCheckIn, check_out: newCheckOut, total_amount: newTotal, ...discountUpdate })
     .eq('id', bookingId)
 
   if (error) return { success: false, error: 'Something went wrong. Please try again.' }
+
+  // Re-derive amount_paid / payment_status from the ledger against the new
+  // total — e.g. an extended stay that was paid in full becomes 'partial'.
+  const totalsResult = await recalculateBookingTotals(supabase, bookingId)
+  if (!totalsResult.success) return totalsResult
 
   revalidatePath('/admin/bookings')
   revalidatePath('/admin/check-in/check-out')
@@ -967,15 +981,15 @@ const CANCELLABLE_STATUSES = ['pending', 'confirmed']
 
 export type CancelBookingResult =
   | {
-      success: true
-      feeCharged: boolean
-      feeAmount: number
-      chargeError?: string
-      // Set only on the "already paid" path (amount_paid > 0) — tells the
-      // UI which disposition was actually applied, so it can show the
-      // right confirmation wording without re-deriving it.
-      moneyDisposition?: MoneyDisposition
-    }
+    success: true
+    feeCharged: boolean
+    feeAmount: number
+    chargeError?: string
+    // Set only on the "already paid" path (amount_paid > 0) — tells the
+    // UI which disposition was actually applied, so it can show the
+    // right confirmation wording without re-deriving it.
+    moneyDisposition?: MoneyDisposition
+  }
   | { success: false; error: string }
 
 /**
@@ -1417,27 +1431,27 @@ export async function changeBookingRoom(
   }
 
   // Same room type: the guest keeps their existing total exactly as is.
-// Only a different type gets repriced (promo-aware, night by night).
-const sameType = fromRoom?.name != null && fromRoom.name === toRoom.name
+  // Only a different type gets repriced (promo-aware, night by night).
+  const sameType = fromRoom?.name != null && fromRoom.name === toRoom.name
 
-let newTotal = oldTotal
-let discountUpdate: { discount_amount?: number } = {}
+  let newTotal = oldTotal
+  let discountUpdate: { discount_amount?: number } = {}
 
-if (!sameType) {
-  const promos = await getPromotions(supabase)
-  const adjustments = await fetchAdjustments(supabase, bookingId)
-  const priced = priceWithAdjustments(
-    stayTotal(toRoom, booking.check_in, booking.check_out, promos),
-    adjustments
-  )
-  newTotal = priced.total
-  discountUpdate = priced.discountUpdate
-}
+  if (!sameType) {
+    const promos = await getPromotions(supabase)
+    const adjustments = await fetchAdjustments(supabase, bookingId)
+    const priced = priceWithAdjustments(
+      stayTotal(toRoom, booking.check_in, booking.check_out, promos),
+      adjustments
+    )
+    newTotal = priced.total
+    discountUpdate = priced.discountUpdate
+  }
 
-const { error: updateError } = await supabase
-  .from('Bookings')
-  .update({ room_id: newRoomId, total_amount: newTotal, ...discountUpdate })
-  .eq('id', bookingId)
+  const { error: updateError } = await supabase
+    .from('Bookings')
+    .update({ room_id: newRoomId, total_amount: newTotal, ...discountUpdate })
+    .eq('id', bookingId)
   if (updateError) {
     return { success: false, error: updateError.message }
   }
@@ -1835,9 +1849,9 @@ export async function setBookingDiscount(
 
   const newFields = discount
     ? {
-        discount_amount: discount.type === 'amount' ? discount.value : null,
-        discount_percent: discount.type === 'percent' ? discount.value : null,
-      }
+      discount_amount: discount.type === 'amount' ? discount.value : null,
+      discount_percent: discount.type === 'percent' ? discount.value : null,
+    }
     : { discount_amount: null, discount_percent: null }
   if (discount?.type === 'amount' && discount.value > roomTotal) {
     return {
@@ -1965,7 +1979,7 @@ export async function updateGuestDetails(
     const before = ((booking[key] as string | null) ?? '').trim() || null
     const after = next[key]
     if (before !== after) {
-      ;(update as Record<string, string | null>)[key] = after
+      ; (update as Record<string, string | null>)[key] = after
       changes[key] = { from: before, to: after }
     }
   }
@@ -2160,15 +2174,15 @@ export async function applyGuestCredit(
 export type BookingAuditEntry = {
   id: string
   eventType:
-    | 'room_change'
-    | 'early_checkout'
-    | 'cancellation_money'
-    | 'early_checkin'
-    | 'late_checkout'
-    | 'discount'
-    | 'promo_reprice'
-    | 'guest_details_updated'
-    | 'online_payment_credit'
+  | 'room_change'
+  | 'early_checkout'
+  | 'cancellation_money'
+  | 'early_checkin'
+  | 'late_checkout'
+  | 'discount'
+  | 'promo_reprice'
+  | 'guest_details_updated'
+  | 'online_payment_credit'
   reason: string | null
   details: Record<string, unknown>
   performedBy: string | null
